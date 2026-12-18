@@ -1,0 +1,147 @@
+# ============================================================
+# Final model: PACE (GCV) time basis -> neural-network fixed effects
+#              -> cross-fitted ML for (D, sigma2) -> dynamic prediction
+#
+# Run:  python run_final_model.py                 (uses this file)
+#       python run_final_model.py --config CONFIG.yaml --scenario N500_basis-plateau --rep 0
+# Relative paths are resolved against the folder containing this file.
+# ============================================================
+
+# ---------------- Data ----------------
+data:
+  root: data_v3_old                 # one sub-folder per scenario, one repXXX folder per dataset
+  scenarios: all                # "all" or a list, e.g. [N500_basis-plateau, N2000_basis-relapse]
+  # Replications per scenario: "all", an integer k (rep000..rep{k-1}), a list [0, 3, 7],
+  # or a mapping by sample-size prefix, e.g. {N500: 20, N2000: 10}.
+  reps: {N500: 20, N2000: 20}
+  dgp_config: config_v3_old.yaml    # used ONLY to evaluate against the simulation truth
+
+output_dir: results_final
+overwrite: false                # false: skip datasets (and PACE fits) whose outputs already exist
+workers: 6                      # datasets processed in parallel
+
+# ---------------- Stage 1: time basis by PACE (R package fdapace) ----------------
+# Fitted on TRAINING observations only. Basis = orthonormalized [pooled mean, phi1].
+basis:
+  mean_bw_method: GCV           # GCV | Default
+  cov_bw_method: GCV            # GCV | Default
+  grid_size: 101
+  rank_tol: 1.0e-7              # reject if mean and phi1 are (nearly) collinear
+  max_extrapolation: 0.01       # allowed gap between fdapace work grid and [0, 1]
+  rscript: Rscript
+  r_script: estimate_basis_fdapace_v3.R
+
+# ---------------- Stage 2: neural-network fixed effects ----------------
+# Joint Gaussian marginal likelihood on TRAINING data; early stopping on validation NLL.
+network:
+  hidden_dims: [16]             # [] gives a linear mean f0(x) = alpha + Bx
+  dropout: 0.25
+  standardize_x: true           # with training mean / sd
+
+training:
+  seed: 20261120                # actual seed = seed + rep
+  batch_size: 32
+  epochs: 300
+  patience: 35
+  learning_rate: 0.001
+  weight_decay: 1.0             # AdamW (decoupled) weight decay on network weights
+  covariance_learning_rate: 0.001
+  init_D_diag: 0.5              # fixed, non-oracle starting values
+  init_sigma2: 1.0
+  torch_num_threads: 1
+
+# ---------------- Stage 3: covariance parameters ----------------
+# (D, sigma2) maximize the exact likelihood of the residuals chosen by `refit_split`.
+# crossfit: training subjects are split at random into n_folds; each fold's residuals use
+#   a mean network retrained on the other folds (same network / training settings, basis
+#   and validation subjects). Predictions still use the network fitted to all of training.
+# val | train: residuals of the full-data network on that split.
+# none: keep the joint training-time estimates.
+covariance:
+  refit_split: crossfit         # crossfit | val | train | none
+  n_folds: 5                    # crossfit only; network fits per dataset = n_folds + 1
+  max_iter: 1000
+  gtol: 1.0e-7
+
+# ---------------- Stage 4: dynamic prediction ----------------
+# cold: fixed effect only. warm_c: BLUP from visits with t <= c, predicting targets t > c.
+prediction:
+  cold: true
+  history_cutoffs: [0.25, 0.5]
+  save_predictions: true        # per-subject predictions (npz)
+
+# ---------------- Evaluation ----------------
+# Prediction: RMSE against the latent test trajectories (all subject x target pairs),
+# for each setting above. Estimation: f0 trajectory, random-effect kernel, D, sigma2.
+# Runtime is always recorded as part of the evaluation: wall-clock and CPU seconds per
+# stage (load_data, basis, network, covariance, prediction, evaluation, total) in
+# <output_dir>/<scenario>/repXXX/timing.csv and <output_dir>/summary/timing*.csv.
+# Data loading is reported separately and is NOT counted in "total" or in the
+# run time of a whole invocation (sum of per-dataset totals, summary/run_info.json).
+# For timing comparisons set workers: 1 (concurrent datasets share CPU, which
+# inflates wall-clock time; CPU seconds are unaffected).
+
+# ============================================================
+# Model comparison (run_comparison.py): lmm, nn, lmmnn and ours on the same
+# datasets (data section above), scored by the same prediction / estimation /
+# timing code. "ours" uses the basis / network / training / covariance sections.
+# The nn and lmmnn baselines inherit `network` and `training`; any key listed
+# under comparison.nn / comparison.lmmnn overrides it for that model only.
+# ============================================================
+comparison:
+  models: [lmm, nn, lmmnn, lstm, ours]
+  output_dir: results_compare
+  workers: 6
+
+  # Same validation-only grid for every network model (nn, lmmnn, lstm [GRU cell], ours):
+  #   python tune_hyperparams.py   -> <output_dir>/tuning/selected.json, then run_comparison.py
+  # The selection of a scenario is applied to all of its reps. Shared conventions of the network
+  # models: y is divided by its training SD (no centering) and AdamW weight decay is applied to
+  # weight matrices only (biases and covariance parameters are not decayed).
+  tuning:
+    use: false                  # false: use the values in this file instead of selected.json
+                                # FIXED values for every network model (no tuning):
+                                # learning_rate 0.001, weight_decay 1.0, dropout 0.25
+                                # (training / network below; comparison.lstm set to the same)
+    reps: [0]                   # datasets used for tuning (validation split only)
+    grid:
+      learning_rate: [0.001, 0.01]
+      weight_decay: [0.0, 1.0]
+      dropout: [0.0, 0.25]
+
+  lmm:                          # lme4: y ~ (x1..xp) * t + (1 + t | subject), ML on training
+    rscript: Rscript
+    r_script: fit_lmm_final.R
+    lmm_functions: train_lmm_v3.R
+
+  nn:                           # inputs (x, t) -> y, MSE loss, AdamW, early stopping on val MSE
+    {}                          # e.g. hidden_dims: [16], weight_decay: 1.0
+
+  lstm:                         # train_lstm_v3.py + model/lstm.py: e = MLP(x) sets the initial state,
+                                # GRU reads history [t, y, dt], decoder MLP([h, e, t, t - t_last]) -> y(t)
+                                # (model name kept as "lstm"; the recurrent cell is a GRU)
+    # Sized to match the other models (nn 1,649 / lmmnn 1,654 / ours 1,654 parameters at
+    # p = 100, network.hidden_dims [16]): with these values the model has 1,648.
+    # Re-check if p or network.hidden_dims change.
+    x_hidden: [12]              # covariate encoder MLP hidden layers
+    embed_dim: 8                # subject embedding e
+    lstm_hidden: 5              # recurrent state size (one layer)
+    decoder_hidden: [8]         # decoder MLP hidden layers
+    dropout: 0.25               # fixed, = network.dropout
+    x_dropout: 0.0              # input dropout on x (against memorizing subjects from x)
+    learning_rate: 0.001        # AdamW; fixed, = training.learning_rate
+    weight_decay: 1.0           # fixed, = training.weight_decay
+    samples_per_subject: 1      # random history/target splits per subject per epoch
+    cold_prob: 0.2              # probability a training split has no history (cold start)
+                                # batch_size / epochs / patience: from `training` unless set here
+    # Previous (old-architecture) grid search, kept for reference; its hidden_size 5,
+    # lr 0.01, weight_decay 1.0, dropout 0.0 are reused above:
+    #   hidden_size [5, 10, 20, 50], num_layers [1, 2], dropout [0.0, 0.25],
+    #   learning_rate [0.001, 0.01], weight_decay [0.0, 1.0]
+
+  lmmnn:                        # dynamic LMMNN backend (TensorFlow, Adam + Keras L2)
+    backend_dir: dynamic LMMNN
+    l2_lambda: 0.0              # Keras kernel L2: off. LMMNN now uses AdamW weight decay
+                                # (training.weight_decay / tuned), kernels only, like the others
+    covariance: crossfit        # crossfit (covariance.n_folds, same folds as ours) | refit_val |
+                                # original (LMMNN's joint estimate)

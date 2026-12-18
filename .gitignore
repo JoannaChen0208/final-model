@@ -1,0 +1,15 @@
+# Python / OS
+__pycache__/
+*.pyc
+.DS_Store
+
+# Data (large; regenerate with the simulation scripts)
+data_v3/
+data_v3_old/
+data_v3_nonlinear/
+data_rossmann/
+rossmann_real_datasets/
+
+# Results and logs
+results_*/
+*.log

@@ -1,0 +1,41 @@
+# ============================================================
+# Nonlinear longitudinal DGP — sigmoid + Gaussian bump
+# Compatible with the revised simulate_dataset_v3.py
+# ============================================================
+seed: 20261119
+n_reps: 20
+common_random_numbers: true
+output_dir: data_v3_nonlinear
+save_format: csv
+
+# Cohort sizes (training and validation are separate cohorts)
+sample_sizes: [500, 2000]
+val_frac: 0.15
+n_test: 2000
+
+# Baseline covariates: first 10 of 100 affect the nonlinear curve
+p: 100
+
+# Measurement error variance and subject-specific intercept variance
+sigma2: 1.0
+random_intercept_var: 0.3
+
+# Sparse, irregular longitudinal observations
+train_visits:
+  m_min: 1
+  m_max: 6
+  poisson_lambda: 2
+  t_low: 0.0
+  t_high: 1.0
+
+# Common prediction grid
+# 17 targets are required by the current generator's validation check
+test_design:
+  targets: [0, 0.0625, 0.125, 0.1875, 0.25, 0.3125, 0.375, 0.4375, 0.5, 0.5625, 0.625, 0.6875, 0.75, 0.8125, 0.875, 0.9375, 1]
+  save_target_y: false
+
+# Truth curves and population covariance kernel
+truth_grid_size: 101
+truth_mc_samples: 20000
+save_test_grid: true
+save_train_truth: true
